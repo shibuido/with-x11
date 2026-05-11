@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# with-x11 — Detect active X11 session and run a command with DISPLAY/XAUTHORITY,
+#             or inject X11 env vars into the current shell when sourced.
+#
+# Usage:
+#   with-x11 <command> [args...]    # run command with X11 env
+#   with-x11                        # print export commands (eval-able)
+#   source with-x11                 # inject into current shell
+#   eval "$(with-x11)"              # inject into current shell (alternative)
+#
+# Environment:
+#   WITH_X11_DISPLAY    — override DISPLAY detection
+#   WITH_X11_XAUTHORITY — override XAUTHORITY detection
+
+set -euo pipefail
+
+_with_x11_detect_display() {
+    # 1. Explicit override
+    if [[ -n "${WITH_X11_DISPLAY:-}" ]]; then
+        echo "$WITH_X11_DISPLAY"
+        return 0
+    fi
+
+    # 2. Already set in environment
+    if [[ -n "${DISPLAY:-}" ]]; then
+        echo "$DISPLAY"
+        return 0
+    fi
+
+    # 3. tmux server environment (useful inside tmux panes)
+    if [[ -n "${TMUX:-}" ]]; then
+        local tmux_display
+        tmux_display=$(tmux show-env 2>/dev/null | sed -n 's/^DISPLAY=//p') || true
+        if [[ -n "$tmux_display" ]]; then
+            echo "$tmux_display"
+            return 0
+        fi
+    fi
+
+    # 4. loginctl — find X11 session for current user
+    if command -v loginctl &>/dev/null; then
+        local sid x11disp
+        while read -r sid _rest; do
+            x11disp=$(loginctl show-session "$sid" -p X11Display --value 2>/dev/null) || continue
+            if [[ -n "$x11disp" ]]; then
+                echo "$x11disp"
+                return 0
+            fi
+        done < <(loginctl --no-legend list-sessions 2>/dev/null | grep "$(whoami)")
+    fi
+
+    # 5. Scan /proc for DISPLAY in own processes
+    local display
+    display=$(ps e -u "$USER" 2>/dev/null \
+        | sed -rn 's/.* DISPLAY=(:[0-9.]+).*/\1/p' \
+        | head -1) || true
+    if [[ -n "$display" ]]; then
+        echo "$display"
+        return 0
+    fi
+
+    # 6. Infer from X11 unix socket
+    local sock
+    sock=$(ls /tmp/.X11-unix/X* 2>/dev/null | head -1) || true
+    if [[ -n "$sock" ]]; then
+        echo ":${sock##*X}"
+        return 0
+    fi
+
+    return 1
+}
+
+_with_x11_detect_xauthority() {
+    # 1. Explicit override
+    if [[ -n "${WITH_X11_XAUTHORITY:-}" ]]; then
+        echo "$WITH_X11_XAUTHORITY"
+        return 0
+    fi
+
+    # 2. Already set and file exists
+    if [[ -n "${XAUTHORITY:-}" && -r "${XAUTHORITY}" ]]; then
+        echo "$XAUTHORITY"
+        return 0
+    fi
+
+    # 3. tmux server environment
+    if [[ -n "${TMUX:-}" ]]; then
+        local tmux_xauth
+        tmux_xauth=$(tmux show-env 2>/dev/null | sed -n 's/^XAUTHORITY=//p') || true
+        if [[ -n "$tmux_xauth" && -r "$tmux_xauth" ]]; then
+            echo "$tmux_xauth"
+            return 0
+        fi
+    fi
+
+    # 4. Scan /proc for XAUTHORITY in own processes
+    local xauth
+    xauth=$(ps e -u "$USER" 2>/dev/null \
+        | sed -rn 's/.* XAUTHORITY=([^ ]+).*/\1/p' \
+        | sort -u | while read -r f; do [[ -r "$f" ]] && echo "$f" && break; done) || true
+    if [[ -n "$xauth" ]]; then
+        echo "$xauth"
+        return 0
+    fi
+
+    # 5. Default location
+    if [[ -r "$HOME/.Xauthority" ]]; then
+        echo "$HOME/.Xauthority"
+        return 0
+    fi
+
+    return 1
+}
+
+_with_x11_verify() {
+    local display="$1" xauth="$2"
+    if command -v xdpyinfo &>/dev/null; then
+        DISPLAY="$display" XAUTHORITY="$xauth" xdpyinfo &>/dev/null
+    else
+        # Fallback: try to stat the socket
+        local num="${display#:}"
+        num="${num%%.*}"
+        [[ -S "/tmp/.X11-unix/X${num}" ]]
+    fi
+}
+
+_with_x11_main() {
+    local detected_display detected_xauth
+
+    detected_display=$(_with_x11_detect_display) || {
+        echo "with-x11: ERROR: No active X11 display found" >&2
+        return 1
+    }
+
+    detected_xauth=$(_with_x11_detect_xauthority) || {
+        echo "with-x11: WARNING: No XAUTHORITY found, using default" >&2
+        detected_xauth="$HOME/.Xauthority"
+    }
+
+    # Verify connectivity
+    if ! _with_x11_verify "$detected_display" "$detected_xauth"; then
+        echo "with-x11: WARNING: Could not verify X11 connection to $detected_display" >&2
+        echo "with-x11: DISPLAY=$detected_display XAUTHORITY=$detected_xauth" >&2
+    fi
+
+    if [[ $# -gt 0 ]]; then
+        # Run the command with X11 env
+        DISPLAY="$detected_display" XAUTHORITY="$detected_xauth" exec "$@"
+    else
+        # Print export statements (for eval or sourcing)
+        echo "export DISPLAY='$detected_display'"
+        echo "export XAUTHORITY='$detected_xauth'"
+    fi
+}
+
+# Detect if being sourced vs executed
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    # Executed directly: run command or print exports
+    _with_x11_main "$@"
+else
+    # Sourced: inject into current shell
+    _with_x11_detected_display=$(_with_x11_detect_display 2>/dev/null) && \
+        export DISPLAY="$_with_x11_detected_display"
+    _with_x11_detected_xauth=$(_with_x11_detect_xauthority 2>/dev/null) && \
+        export XAUTHORITY="$_with_x11_detected_xauth"
+    unset _with_x11_detected_display _with_x11_detected_xauth
+
+    if [[ -n "${DISPLAY:-}" ]]; then
+        echo "with-x11: DISPLAY=$DISPLAY XAUTHORITY=${XAUTHORITY:-<unset>}" >&2
+    else
+        echo "with-x11: WARNING: Could not detect X11 display" >&2
+    fi
+fi
